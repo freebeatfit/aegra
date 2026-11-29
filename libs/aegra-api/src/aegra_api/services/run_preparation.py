@@ -5,6 +5,8 @@ resume-command validation, and config/context merging logic.
 """
 
 import asyncio
+import re
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from functools import cache
 from typing import Any
@@ -21,6 +23,7 @@ from aegra_api.config import load_checkpointer_config
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
 from aegra_api.core.auth_scope import ensure_thread_visible, scalar_in_session
+from aegra_api.core.database import db_manager
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
@@ -30,7 +33,7 @@ from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, Run
 from aegra_api.models.runs import Durability
 from aegra_api.services.executor import executor
 from aegra_api.services.langgraph_service import get_langgraph_service
-from aegra_api.services.run_status import set_thread_status
+from aegra_api.services.run_status import ACTIVE_RUN_STATES, set_thread_status
 from aegra_api.services.webhook_policy import ensure_webhook_allowed
 from aegra_api.settings import settings
 from aegra_api.utils.assistants import resolve_assistant_id
@@ -210,6 +213,77 @@ async def update_thread_metadata(
     )
 
 
+async def _reject_if_thread_busy(session: AsyncSession, thread_id: str) -> None:
+    """409 when the thread has an active run, as the official server answers ``multitask_strategy="reject"``.
+
+    The thread row stays locked until the caller commits its run, so concurrent creations on any replica
+    see each other's runs.
+    """
+    await session.execute(select(ThreadORM.thread_id).where(ThreadORM.thread_id == thread_id).with_for_update())
+    active_run_id = await session.scalar(
+        select(RunORM.run_id).where(RunORM.thread_id == thread_id, RunORM.status.in_(ACTIVE_RUN_STATES)).limit(1)
+    )
+    if active_run_id is not None:
+        raise HTTPException(
+            409, "Thread is already running a task. Wait for it to finish or choose a different multitask strategy."
+        )
+
+
+# langgraph interrupt ids are xxh3-128 hexdigests; a resume map is only
+# recognized as id-targeted when every key matches this shape.
+INTERRUPT_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+# The pending-write channel LangGraph saves a task's raised interrupts under.
+_INTERRUPT_CHANNEL = "__interrupt__"
+
+
+class InterruptNotPendingError(HTTPException):
+    """A resume whose interrupt is no longer pending; v2 commands answer it as ``no_such_interrupt``."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(409, detail)
+
+
+async def _pending_interrupt_ids(thread_id: str) -> set[str | None]:
+    """Ids of the interrupts pending on the thread's latest root checkpoint."""
+    saved = await db_manager.get_checkpointer().aget_tuple(
+        {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+    )
+    pending_writes = (saved.pending_writes if saved else None) or []
+    return {
+        getattr(interrupt, "id", None)
+        for _task_id, channel, value in pending_writes
+        if channel == _INTERRUPT_CHANNEL
+        for interrupt in (value if isinstance(value, Sequence) else [value])
+    }
+
+
+async def non_pending_interrupt_message(thread_id: str, interrupt_ids: Iterable[str]) -> str | None:
+    """Why the first of *interrupt_ids* not pending on the thread can't be answered, or None."""
+    pending = await _pending_interrupt_ids(thread_id)
+    unknown_id = next((interrupt_id for interrupt_id in interrupt_ids if interrupt_id not in pending), None)
+    return None if unknown_id is None else f"Unknown or already-consumed interrupt: {unknown_id}"
+
+
+async def _refuse_if_interrupt_answered(session: AsyncSession, thread_id: str, resume: Any) -> None:
+    """Refuse a resume that a concurrent one already answered.
+
+    The thread row stays locked until the caller commits its run and marks the thread busy, so of two
+    answers racing on any replicas only the first resumes.
+    """
+    status = await session.scalar(select(ThreadORM.status).where(ThreadORM.thread_id == thread_id).with_for_update())
+    if status != "interrupted":
+        raise InterruptNotPendingError("The thread's interrupt was already answered.")
+    if not (
+        isinstance(resume, dict)
+        and resume
+        and all(isinstance(key, str) and INTERRUPT_ID_PATTERN.fullmatch(key) for key in resume)
+    ):
+        return
+    message = await non_pending_interrupt_message(thread_id, resume)
+    if message is not None:
+        raise InterruptNotPendingError(message)
+
+
 def _resolve_checkpoint(request: RunCreate) -> dict[str, Any] | None:
     """Fold the top-level ``checkpoint_id`` into ``checkpoint``; ``checkpoint`` keys win."""
     if request.checkpoint_id is None:
@@ -310,10 +384,9 @@ async def _prepare_run(
     user: User,
     *,
     initial_status: str,
-    event_streaming_v2: bool = False,
     validate_webhook: bool = True,
 ) -> tuple[str, Run, RunJob]:
-    """Shared run-creation logic used by create, stream, and wait endpoints.
+    """Shared run-creation logic used by the run routes, crons and v2 commands.
 
     Validates inputs, resolves the assistant, persists the RunORM record,
     builds a RunJob, submits it to the executor, and returns the triple
@@ -324,6 +397,11 @@ async def _prepare_run(
     if validate_webhook:
         await ensure_webhook_allowed(request.webhook)
     await _validate_resume_command(session, thread_id, request.command)
+    # Lock after the resume check: its settle poll must not hold the lock finalize_run needs.
+    if request.multitask_strategy == "reject":
+        await _reject_if_thread_busy(session, thread_id)
+    if request.command and "resume" in request.command:
+        await _refuse_if_interrupt_answered(session, thread_id, request.command["resume"])
 
     run_id = str(uuid4())
     langgraph_service = get_langgraph_service()
@@ -387,17 +465,14 @@ async def _prepare_run(
             input_data=request.input,  # preserve None so LangGraph resumes from checkpoint
             config=config,
             context=context,
-            stream_mode=request.stream_mode,
             checkpoint=_resolve_checkpoint(request),
             command=request.command,
             durability=_resolve_durability(request),
-            event_streaming_v2=event_streaming_v2,
         ),
         behavior=RunBehavior(
             interrupt_before=request.interrupt_before,
             interrupt_after=request.interrupt_after,
             multitask_strategy=request.multitask_strategy,
-            subgraphs=request.stream_subgraphs or False,
             webhook=request.webhook or None,
         ),
         run_metadata=request.metadata or {},

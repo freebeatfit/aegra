@@ -4,17 +4,25 @@ import contextlib
 import json
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, MutableMapping
-from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
+import anyio
+import structlog
 from sse_starlette import EventSourceResponse, ServerSentEvent
+from sse_starlette.sse import SendTimeoutError
+from starlette.types import Message, Receive, Scope, Send
 
 from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.settings import settings
 
+logger = structlog.getLogger(__name__)
+
 # Global serializer instance
 _serializer = GeneralSerializer()
+
+# A client that stops reading would block a send forever, holding the stream and
+# its Redis read. The LangGraph Agent Server's value (sse.py SEND_TIMEOUT_SECS).
+SEND_TIMEOUT_SECS: float = 120
 
 # Cached SSE keepalive payload: ``: heartbeat\r\n\r\n`` (15 bytes).
 # Matches langgraph-api's wire-format so tcpdump/logs line up with LangGraph
@@ -89,6 +97,26 @@ async def sse_to_bytes(inner: AsyncGenerator[str, None]) -> AsyncGenerator[bytes
             yield chunk.encode("utf-8")
 
 
+class _SendTimeoutEventSourceResponse(EventSourceResponse):
+    """Ends the response when a send, heartbeats included, waits longer than ``send_timeout``.
+
+    sse-starlette times out data sends only; on an idle thread stream the
+    heartbeat is the only send, so it must time out too.
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_or_time_out(message: Message) -> None:
+            with anyio.move_on_after(self.send_timeout) as timeout:
+                await send(message)
+            if timeout.cancelled_caught:
+                raise SendTimeoutError()
+
+        try:
+            await super().__call__(scope, receive, send_or_time_out)
+        except* SendTimeoutError:
+            logger.warning("Closing a stream whose client stopped reading")
+
+
 def make_sse_response(
     body: AsyncIterator[bytes],
     *,
@@ -99,14 +127,15 @@ def make_sse_response(
     """Construct an ``EventSourceResponse`` with our shared SSE defaults.
 
     Centralizes ping interval + heartbeat factory so every SSE endpoint
-    emits identical wire-format keepalives. ``settings`` is read at call
-    time so live overrides (e.g. tests, env reloads) take effect.
+    emits identical wire-format keepalives, and the send timeout. ``settings``
+    and ``SEND_TIMEOUT_SECS`` are read at call time so overrides take effect.
     """
-    return EventSourceResponse(
+    return _SendTimeoutEventSourceResponse(
         body,
         status_code=status_code,
         ping=settings.app.sse_ping_interval_secs,
         ping_message_factory=heartbeat_factory,
+        send_timeout=SEND_TIMEOUT_SECS,
         client_close_handler_callable=close_handler,
         headers=dict(headers),
     )
@@ -147,107 +176,3 @@ def format_sse_message(
     lines.append("")  # Empty line to end the event
 
     return "\n".join(lines) + "\n"
-
-
-def create_metadata_event(run_id: str, event_id: str | None = None, attempt: int = 1) -> str:
-    """Create metadata event for LangSmith Studio compatibility"""
-    data = {"run_id": run_id, "attempt": attempt}
-    return format_sse_message("metadata", data, event_id)
-
-
-def create_debug_event(debug_data: dict[str, Any], event_id: str | None = None) -> str:
-    """Create debug event with checkpoint fields for LangSmith Studio compatibility"""
-
-    # Add checkpoint and parent_checkpoint fields if not present
-    if "payload" in debug_data and isinstance(debug_data["payload"], dict):
-        payload = debug_data["payload"]
-
-        # Extract checkpoint from config.configurable
-        if "checkpoint" not in payload and "config" in payload:
-            config = payload.get("config", {})
-            if isinstance(config, dict) and "configurable" in config:
-                configurable = config["configurable"]
-                if isinstance(configurable, dict):
-                    payload["checkpoint"] = {
-                        "thread_id": configurable.get("thread_id"),
-                        "checkpoint_id": configurable.get("checkpoint_id"),
-                        "checkpoint_ns": configurable.get("checkpoint_ns", ""),
-                    }
-
-        # Extract parent_checkpoint from parent_config.configurable
-        if "parent_checkpoint" not in payload and "parent_config" in payload:
-            parent_config = payload.get("parent_config")
-            if isinstance(parent_config, dict) and "configurable" in parent_config:
-                configurable = parent_config["configurable"]
-                if isinstance(configurable, dict):
-                    payload["parent_checkpoint"] = {
-                        "thread_id": configurable.get("thread_id"),
-                        "checkpoint_id": configurable.get("checkpoint_id"),
-                        "checkpoint_ns": configurable.get("checkpoint_ns", ""),
-                    }
-            elif parent_config is None:
-                payload["parent_checkpoint"] = None
-
-    return format_sse_message("debug", debug_data, event_id)
-
-
-def create_end_event(event_id: str | None = None, status: str = "success") -> str:
-    """Create end event — signals completion of stream."""
-    return format_sse_message("end", {"status": status}, event_id)
-
-
-def create_error_event(error: str | dict[str, Any], event_id: str | None = None) -> str:
-    """Create error event with structured error information.
-
-    Error format: {"error": str, "message": str}
-    This format ensures compatibility with standard SSE error event consumers.
-
-    Args:
-        error: Either a simple error string, or a dict with structured error info.
-               Dict format: {"error": "ErrorType", "message": "detailed message"}
-        event_id: Optional SSE event ID for reconnection support.
-
-    Returns:
-        SSE-formatted error event string with standard error format.
-    """
-    if isinstance(error, dict):
-        # Structured error format - standard format: {error: str, message: str}
-        data = {
-            "error": error.get("error", "Error"),
-            "message": error.get("message", str(error)),
-        }
-    else:
-        # Simple string format - wrap it to standard format
-        data = {
-            "error": "Error",
-            "message": str(error),
-        }
-    return format_sse_message("error", data, event_id)
-
-
-def create_messages_event(messages_data: Any, event_type: str = "messages", event_id: str | None = None) -> str:
-    """Create messages event (messages, messages/partial, messages/complete, messages/metadata)"""
-    # Handle tuple format for token streaming: (message_chunk, metadata)
-    if isinstance(messages_data, tuple) and len(messages_data) == 2:
-        message_chunk, metadata = messages_data
-        # Format as expected by LangGraph SDK client
-        data = [message_chunk, metadata]
-        return format_sse_message(event_type, data, event_id)
-    else:
-        # Handle list of messages format
-        return format_sse_message(event_type, messages_data, event_id)
-
-
-@dataclass
-class SSEEvent:
-    """SSE Event data structure for event storage"""
-
-    id: str
-    event: str
-    data: dict[str, Any]
-    timestamp: datetime | None = None
-
-    def __post_init__(self) -> None:
-        """Set timestamp to current UTC time if not provided."""
-        if self.timestamp is None:
-            self.timestamp = datetime.now(UTC)

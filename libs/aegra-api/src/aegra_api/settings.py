@@ -344,6 +344,9 @@ class RedisSettings(EnvBase):
     REDIS_URL: str = "redis://localhost:6379/0"
     REDIS_CHANNEL_PREFIX: str = "aegra:run:"
     REDIS_MAX_CONNECTIONS: int = 250
+    # Pool for thread stream reads: each open stream holds one connection while it
+    # blocks. The LangGraph Agent Server's REDIS_STREAM_READ_MAX_CONNECTIONS default.
+    REDIS_STREAM_READ_MAX_CONNECTIONS: int = Field(default=2000, gt=0)
     # PING pooled connections idle longer than this (seconds) before reuse, so
     # server-side idle disconnects don't surface as ConnectionError. 0 disables.
     REDIS_HEALTH_CHECK_INTERVAL: int = Field(default=30, ge=0)
@@ -484,6 +487,9 @@ class EventStreamingSettings(EnvBase):
     """
 
     FF_V2_EVENT_STREAMING: bool = True
+    # A thread's events older than this are trimmed on its next write (never the root's latest
+    # snapshot or what follows it), and its keys expire this long after its last write. Official name.
+    RESUMABLE_STREAM_TTL_SECONDS: int = Field(default=120, gt=0)
 
 
 class Settings:

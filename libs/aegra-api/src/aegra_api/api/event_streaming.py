@@ -17,7 +17,9 @@ import anyio
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
+from redis import RedisError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette import EventSourceResponse
 
@@ -31,7 +33,7 @@ from aegra_api.models import User
 from aegra_api.models.event_streaming import EventStreamRequest, ThreadCommand
 from aegra_api.services.event_streaming.capabilities import get_v2_capabilities
 from aegra_api.services.event_streaming.commands import handle_command
-from aegra_api.services.event_streaming.session import RunLister, ThreadEventSession, validate_channels
+from aegra_api.services.event_streaming.session import RunLookup, ThreadEventSession, VisibleRun, validate_channels
 
 logger = structlog.getLogger(__name__)
 
@@ -50,30 +52,28 @@ async def _verify_thread_owned_or_new(session: AsyncSession, thread_id: str, use
         raise HTTPException(404, f"Thread '{thread_id}' not found")
 
 
-def _thread_run_lister(thread_id: str, user: User) -> RunLister:
-    """Async callable returning the thread's (run_id, status, graph_name) rows (oldest first), user-scoped.
+def _thread_run_lookup(thread_id: str, user: User) -> RunLookup:
+    """Look up a run the stream sees for the first time: None if the caller can't see it.
 
-    Called repeatedly while a stream is live so a run started after the stream
-    opened is picked up. Status lets the session drain historical runs whose
-    broker events expired instead of tailing them forever; graph_name feeds the
-    run's root lifecycle events. Each tick uses a short-lived session so a
-    connection is not held for the whole SSE lifetime (see #423).
+    One query per new run id, like the LangGraph Agent Server's run fetch, in a
+    short-lived session so no connection is held for the SSE lifetime (#423).
     """
 
-    async def list_run_ids() -> list[tuple[str, str | None, str | None]]:
+    async def visible_run(run_id: str) -> VisibleRun | None:
         maker = _get_session_maker()
         # sse-starlette's anyio cancel punches through asyncio.shield (#530).
         with anyio.CancelScope(shield=True):
             async with maker() as session:
-                rows = await session.execute(
-                    select(RunORM.run_id, RunORM.status, AssistantORM.graph_id)
+                result = await session.execute(
+                    select(AssistantORM.graph_id)
+                    .select_from(RunORM)
                     .outerjoin(AssistantORM, RunORM.assistant_id == AssistantORM.assistant_id)
-                    .where(RunORM.thread_id == thread_id, RunORM.user_id == user.identity)
-                    .order_by(RunORM.created_at.asc())
+                    .where(RunORM.run_id == run_id, RunORM.thread_id == thread_id, RunORM.user_id == user.identity)
                 )
-                return [(run_id, status, graph_id) for run_id, status, graph_id in rows.all()]
+                row = result.first()
+        return None if row is None else VisibleRun(graph=row[0])
 
-    return list_run_ids
+    return visible_run
 
 
 def _require_v2_enabled() -> None:
@@ -109,10 +109,11 @@ async def stream_thread_events(
     Thread-scoped: events for any run on the thread flow through, so a
     client can open the stream then issue ``run.start``. Each SSE frame's
     ``data:`` is a protocol event envelope; ``id:`` is the ``seq`` a client
-    echoes back as ``since`` on resume.
+    echoes back as ``since`` on resume. The stream stays open until the client
+    leaves; a failed read ends it with an ``error`` event.
 
     DB work runs in short-lived sessions (the upfront ownership check here, and
-    each run-lister poll) so no connection is held for the SSE lifetime (#423).
+    one lookup per run the stream sees) so no connection is held for the SSE lifetime (#423).
     """
     _require_v2_enabled()
 
@@ -130,7 +131,7 @@ async def stream_thread_events(
     session_stream = ThreadEventSession(
         thread_id,
         channels=channels,
-        list_run_ids=_thread_run_lister(thread_id, user),
+        lookup_run=_thread_run_lookup(thread_id, user),
         since=body.since,
         namespaces=body.namespaces,
         depth=body.depth,
@@ -171,6 +172,24 @@ async def post_thread_command(
 
 
 async def _frame_events(session_stream: ThreadEventSession) -> AsyncGenerator[str, None]:
-    """Frame v2 event envelopes as SSE messages (event=method, data=envelope, id=seq)."""
-    async for envelope in session_stream.stream():
-        yield format_sse_message(envelope["method"], envelope, str(envelope["seq"]))
+    """Frame v2 event envelopes as SSE messages (event=method, data=envelope, id=seq).
+
+    A thread stream has no natural end, so one that stops failed: send the
+    LangGraph Agent Server's ``error`` event and close, so the client reconnects.
+    """
+    try:
+        async for envelope in session_stream.stream():
+            yield format_sse_message(envelope["method"], envelope, str(envelope["seq"]))
+    # Log reads, run lookups and stored-entry decoding; anything else is a bug and propagates.
+    except (RedisError, OSError, SQLAlchemyError, ValueError, KeyError):
+        logger.exception("Thread event stream failed")
+        yield format_sse_message("error", _THREAD_STREAM_FAILED)
+
+
+# Fixed text: the exception can carry raw backend errors (official api/event_streaming.py).
+_THREAD_STREAM_FAILED = {
+    "type": "error",
+    "id": None,
+    "error": "unknown_error",
+    "message": "Thread event stream failed.",
+}

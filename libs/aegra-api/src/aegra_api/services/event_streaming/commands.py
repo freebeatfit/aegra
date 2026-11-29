@@ -9,7 +9,7 @@ identical; only the transport differs.
 
 from __future__ import annotations
 
-import re
+from collections.abc import Iterable
 from typing import Any
 from uuid import UUID
 
@@ -24,7 +24,13 @@ from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import User
 from aegra_api.models.runs import RunCreate
 from aegra_api.services.event_streaming.protocol import ErrorCode, build_error, build_success
-from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
+from aegra_api.services.run_preparation import (
+    INTERRUPT_ID_PATTERN,
+    InterruptNotPendingError,
+    _apply_create_run_auth,
+    _prepare_run,
+    non_pending_interrupt_message,
+)
 
 logger = structlog.getLogger(__name__)
 
@@ -35,6 +41,9 @@ def _status_to_error_code(status_code: int) -> ErrorCode:
         return "no_such_run"
     if status_code == 403:
         return "permission_denied"
+    if status_code == 409:
+        # A busy thread refusing the run; the protocol has no conflict code, and the official server sends this.
+        return "unknown_error"
     return "invalid_argument"
 
 
@@ -73,6 +82,8 @@ async def handle_command(
             return await _run_start(command_id, params, session=session, thread_id=thread_id, user=user)
         if method == "input.respond":
             return await _input_respond(command_id, params, session=session, thread_id=thread_id, user=user)
+    except InterruptNotPendingError as exc:
+        return build_error(command_id, "no_such_interrupt", str(exc.detail)), None
     except HTTPException as exc:
         return build_error(command_id, _status_to_error_code(exc.status_code), str(exc.detail)), None
     except ValidationError as exc:
@@ -181,7 +192,7 @@ async def _run_start(
     # would discard the pending tasks.
     input_data = params.get("input")
     command: dict[str, Any] | None = None
-    if input_data is not None and await _thread_is_interrupted(session, thread_id, user):
+    if input_data is not None and await _thread_status(session, thread_id, user) == "interrupted":
         command = {"resume": input_data}
         input_data = None
 
@@ -207,16 +218,10 @@ async def _run_start(
     return build_success(command_id, {"run_id": run_id}, applied_through_seq=0), run_id
 
 
-async def _thread_is_interrupted(session: AsyncSession, thread_id: str, user: User) -> bool:
-    status = await session.scalar(
+async def _thread_status(session: AsyncSession, thread_id: str, user: User) -> str | None:
+    return await session.scalar(
         select(ThreadORM.status).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
     )
-    return status == "interrupted"
-
-
-# langgraph interrupt ids are xxh3-128 hexdigests; a resume map is only
-# recognized as id-targeted when every key matches this shape.
-_INTERRUPT_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
 async def _input_respond(
@@ -249,6 +254,11 @@ async def _input_respond(
     context, error_message = _context_from_params(params)
     if context is None:
         return build_error(command_id, "invalid_argument", error_message or "invalid params"), None
+
+    if isinstance(params.get("responses"), list) or params.get("interrupt_id") is not None:
+        message = await _non_pending_interrupt(session, thread_id, user, resume)
+        if message is not None:
+            return build_error(command_id, "no_such_interrupt", message), None
 
     assistant_id = params.get("assistant_id")
     if not isinstance(assistant_id, str) or not assistant_id:
@@ -305,7 +315,7 @@ def _build_resume(params: dict[str, Any]) -> tuple[Any, tuple[ErrorCode, str] | 
             if not isinstance(entry, dict) or "response" not in entry:
                 return None, ("invalid_argument", "Each responses entry requires interrupt_id and response.")
             interrupt_id = entry.get("interrupt_id")
-            if not isinstance(interrupt_id, str) or not _INTERRUPT_ID_PATTERN.fullmatch(interrupt_id):
+            if not isinstance(interrupt_id, str) or not INTERRUPT_ID_PATTERN.fullmatch(interrupt_id):
                 return None, ("no_such_interrupt", f"Unknown interrupt id {interrupt_id!r}.")
             resume_map[interrupt_id] = entry["response"]
         if not resume_map:
@@ -319,9 +329,22 @@ def _build_resume(params: dict[str, Any]) -> tuple[Any, tuple[ErrorCode, str] | 
     if interrupt_id is None:
         # Untargeted resume: valid only while a single interrupt is pending.
         return params["response"], None
-    if not isinstance(interrupt_id, str) or not _INTERRUPT_ID_PATTERN.fullmatch(interrupt_id):
+    if not isinstance(interrupt_id, str) or not INTERRUPT_ID_PATTERN.fullmatch(interrupt_id):
         return None, ("no_such_interrupt", f"Unknown interrupt id {interrupt_id!r}.")
     return {interrupt_id: params["response"]}, None
+
+
+async def _non_pending_interrupt(
+    session: AsyncSession, thread_id: str, user: User, interrupt_ids: Iterable[str]
+) -> str | None:
+    """Why an id is not pending on the thread's latest checkpoint, or None.
+
+    Fails open while a run is in flight, as the official server does: that run may still raise or answer
+    interrupts, and run preparation's resume check decides.
+    """
+    if await _thread_status(session, thread_id, user) in (None, "busy"):
+        return None
+    return await non_pending_interrupt_message(thread_id, interrupt_ids)
 
 
 async def _thread_assistant_id(session: AsyncSession, thread_id: str, user: User) -> str | None:
@@ -335,10 +358,8 @@ async def _thread_assistant_id(session: AsyncSession, thread_id: str, user: User
 
 
 async def _start(session: AsyncSession, thread_id: str, request: RunCreate, user: User) -> str:
-    """Persist + enqueue a run via the shared preparation path (native v3 stream)."""
+    """Persist + enqueue a run via the shared preparation path."""
     thread_exists = await session.scalar(select(ThreadORM.thread_id).where(ThreadORM.thread_id == thread_id))
     await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread_exists is not None)
-    run_id, _run, _job = await _prepare_run(
-        session, thread_id, request, user, initial_status="pending", event_streaming_v2=True
-    )
+    run_id, _run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
     return run_id

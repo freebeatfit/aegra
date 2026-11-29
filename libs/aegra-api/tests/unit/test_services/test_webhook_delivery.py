@@ -49,7 +49,6 @@ def _job(webhook: str | None = _WEBHOOK) -> RunJob:
             input_data={"messages": [{"role": "user", "content": "hi"}]},
             config={"configurable": {"model": "m"}},
             context={"tenant": "acme"},
-            stream_mode=["values"],
             durability="exit",
         ),
         behavior=RunBehavior(interrupt_before=["review"], multitask_strategy="enqueue", webhook=webhook),

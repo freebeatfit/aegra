@@ -18,9 +18,7 @@ from aegra_api.services.run_executor import (
     _GraphResult,
     _lease_loss_cancellations,
     _shutdown_cancellations,
-    _signal_end_event,
     _signal_run_done,
-    _stream_legacy,
     _stream_native_v2,
     _timeout_cancellations,
     execute_run,
@@ -65,8 +63,7 @@ class TestExecuteRunSuccess:
             patch("aegra_api.services.run_executor.start_run", mock_start),
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
             patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor.stream_graph_events", return_value=_empty_async_gen()),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock) as mock_signal_end,
+            patch("aegra_api.services.run_executor.stream_native_v3_events", return_value=_empty_async_gen()),
             patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.with_auth_ctx") as mock_auth,
             patch("aegra_api.services.run_executor.flush_otel_spans"),
@@ -76,6 +73,7 @@ class TestExecuteRunSuccess:
             mock_auth_ctx.__aexit__ = AsyncMock(return_value=False)
             mock_auth.return_value = mock_auth_ctx
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
 
             await execute_run(_make_job())
 
@@ -85,7 +83,7 @@ class TestExecuteRunSuccess:
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "success"
 
-        mock_signal_end.assert_awaited_once_with("run-1", "success")
+        mock_streaming.signal_run_end.assert_awaited_once_with("run-1", "success")
 
 
 class TestExecuteRunCancelledError:
@@ -117,7 +115,7 @@ class TestExecuteRunCancelledError:
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "interrupted"
         assert mock_finalize.await_args.kwargs["user_id"] == "user-1"
-        mock_streaming.signal_run_cancelled.assert_awaited_once_with("run-1")
+        mock_streaming.signal_run_cancelled.assert_awaited_once_with("run-1", "thread-1")
 
     @pytest.mark.asyncio
     async def test_timeout_cancel_sets_error_and_signals(self) -> None:
@@ -158,6 +156,7 @@ class TestExecuteRunCancelledError:
         )
         mock_streaming.signal_run_error.assert_awaited_once_with(
             "run-1",
+            "thread-1",
             "TimeoutError: execution failed",
             "TimeoutError",
         )
@@ -195,8 +194,9 @@ class TestExecuteRunException:
         mock_streaming.signal_run_error.assert_awaited_once()
         # Verify sanitized message used (not raw exception)
         error_args = mock_streaming.signal_run_error.await_args
-        assert "RuntimeError" in error_args.args[1]
-        assert "execution failed" in error_args.args[1]
+        assert error_args.args[:2] == ("run-1", "thread-1")
+        assert "RuntimeError" in error_args.args[2]
+        assert "execution failed" in error_args.args[2]
 
 
 def _v3_stream(*events: tuple[str, dict]):  # type: ignore[no-untyped-def]
@@ -215,13 +215,23 @@ class TestStreamNativeV2InterruptDetection:
         result = _GraphResult()
         with (
             patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(*events)),
-            patch.object(run_executor_module, "broker_manager") as bm,
             patch.object(run_executor_module, "streaming_service") as ss,
         ):
-            bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
             ss.put_to_broker = AsyncMock()
             await _stream_native_v2(_make_job(), MagicMock(), {"msg": "x"}, {}, result)
         return result.has_interrupt
+
+    @pytest.mark.asyncio
+    async def test_events_go_to_the_runs_thread_log(self) -> None:
+        event = {"params": {"data": {"messages": []}}}
+        with (
+            patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(("values", event))),
+            patch.object(run_executor_module, "streaming_service") as ss,
+        ):
+            ss.put_to_broker = AsyncMock()
+            await _stream_native_v2(_make_job(), MagicMock(), {"msg": "x"}, {}, _GraphResult())
+
+        ss.put_to_broker.assert_awaited_once_with("run-1", "thread-1", ("values", event))
 
     @pytest.mark.asyncio
     async def test_interrupt_via_values_params_interrupts(self) -> None:
@@ -239,9 +249,25 @@ class TestStreamNativeV2InterruptDetection:
         event = {"params": {"data": {"messages": []}}}
         assert await self._run(("values", event)) is False
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("pending", "expected"), [(("review",), True), ((), False)])
+    async def test_breakpoint_pause_reads_pending_tasks(self, pending: tuple[str, ...], expected: bool) -> None:
+        """A breakpoint pauses without an interrupt event; the state's pending tasks tell."""
+        job = _make_job().model_copy(update={"behavior": RunBehavior(interrupt_before=["review"])})
+        graph = MagicMock()
+        graph.aget_state = AsyncMock(return_value=MagicMock(next=pending))
+        result = _GraphResult()
+        with (
+            patch.object(run_executor_module, "stream_native_v3_events", _v3_stream()),
+            patch.object(run_executor_module, "streaming_service"),
+        ):
+            await _stream_native_v2(job, graph, {"msg": "x"}, {}, result)
+
+        assert result.has_interrupt is expected
+
 
 class TestDurabilityForwarding:
-    """The job's resolved durability reaches both stream producers."""
+    """The job's resolved durability reaches the stream producer."""
 
     @staticmethod
     def _job(durability: Durability | None) -> RunJob:
@@ -253,55 +279,12 @@ class TestDurabilityForwarding:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("durability", ["exit", None])
-    async def test_legacy_stream_receives_job_durability(self, durability: Durability | None) -> None:
-        stream = MagicMock(return_value=_empty_async_gen())
-        with patch.object(run_executor_module, "stream_graph_events", stream):
-            await _stream_legacy(self._job(durability), MagicMock(), {"msg": "x"}, {}, ["values"], _GraphResult())
-
-        assert stream.call_args.kwargs["durability"] == durability
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("durability", ["exit", None])
     async def test_native_v2_stream_receives_job_durability(self, durability: Durability | None) -> None:
         stream = MagicMock(return_value=_empty_async_gen())
         with patch.object(run_executor_module, "stream_native_v3_events", stream):
             await _stream_native_v2(self._job(durability), MagicMock(), {"msg": "x"}, {}, _GraphResult())
 
         assert stream.call_args.kwargs["durability"] == durability
-
-
-class TestSignalEndEvent:
-    @pytest.mark.asyncio
-    async def test_publishes_end_event(self) -> None:
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = False
-        mock_broker.put = AsyncMock()
-
-        with patch("aegra_api.services.run_executor.broker_manager") as mock_bm:
-            mock_bm.get_broker.return_value = mock_broker
-            mock_bm.allocate_event_id = AsyncMock(return_value="run-1_event_5")
-
-            await _signal_end_event("run-1", "success")
-
-        mock_broker.put.assert_awaited_once_with("run-1_event_5", ("end", {"status": "success"}))
-
-    @pytest.mark.asyncio
-    async def test_noop_when_broker_is_none(self) -> None:
-        with patch("aegra_api.services.run_executor.broker_manager") as mock_bm:
-            mock_bm.get_broker.return_value = None
-
-            await _signal_end_event("run-1", "success")
-            # No error, no put call
-
-    @pytest.mark.asyncio
-    async def test_noop_when_broker_is_finished(self) -> None:
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = True
-
-        with patch("aegra_api.services.run_executor.broker_manager") as mock_bm:
-            mock_bm.get_broker.return_value = mock_broker
-
-            await _signal_end_event("run-1", "success")
 
 
 class TestSignalRunDone:
@@ -364,8 +347,7 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor.stream_graph_events", return_value=_empty_async_gen()),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_executor.stream_native_v3_events", return_value=_empty_async_gen()),
             patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
             patch("aegra_api.services.run_executor.with_auth_ctx") as mock_auth,
             patch("aegra_api.services.run_executor.flush_otel_spans") as mock_flush,
@@ -375,6 +357,7 @@ class TestOtelFlushOnRunCompletion:
             mock_auth_ctx.__aexit__ = AsyncMock(return_value=False)
             mock_auth.return_value = mock_auth_ctx
             mock_streaming.cleanup_run = AsyncMock(side_effect=lambda *a: call_order.append("cleanup_run"))
+            mock_streaming.signal_run_end = AsyncMock()
             mock_signal_done.side_effect = lambda *a: call_order.append("signal_run_done")
             mock_flush.side_effect = lambda *a, **kw: call_order.append("flush")
 
@@ -398,6 +381,7 @@ class TestOtelFlushOnRunCompletion:
         ):
             mock_streaming.signal_run_error = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
 
             await execute_run(_make_job())
 
@@ -419,6 +403,7 @@ class TestOtelFlushOnRunCompletion:
         ):
             mock_streaming.signal_run_cancelled = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
 
             with pytest.raises(asyncio.CancelledError):
                 await execute_run(_make_job())
@@ -441,6 +426,7 @@ class TestOtelFlushOnRunCompletion:
         ):
             mock_streaming.signal_run_cancelled = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
 
             _lease_loss_cancellations.add("run-1")
             try:
@@ -467,6 +453,7 @@ class TestOtelFlushOnRunCompletion:
         ):
             mock_streaming.signal_run_cancelled = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
 
             _shutdown_cancellations.add("run-1")
             try:
@@ -483,7 +470,6 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
             patch(
                 "aegra_api.services.run_executor._stream_graph",
@@ -494,6 +480,7 @@ class TestOtelFlushOnRunCompletion:
         ):
             mock_streaming.signal_run_error = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
 
             await execute_run(_make_job())
 
@@ -506,7 +493,6 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as mock_signal_done,
             patch(
                 "aegra_api.services.run_executor._stream_graph",
@@ -520,6 +506,7 @@ class TestOtelFlushOnRunCompletion:
         ):
             mock_streaming.signal_run_error = AsyncMock()
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
 
             await execute_run(_make_job())
 
@@ -540,8 +527,7 @@ class TestOtelFlushOnRunCompletion:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
-            patch("aegra_api.services.run_executor.stream_graph_events", return_value=_empty_async_gen()),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
+            patch("aegra_api.services.run_executor.stream_native_v3_events", return_value=_empty_async_gen()),
             patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.with_auth_ctx") as mock_auth,
             patch("aegra_api.services.run_executor.flush_otel_spans", return_value=False),
@@ -552,6 +538,7 @@ class TestOtelFlushOnRunCompletion:
             mock_auth_ctx.__aexit__ = AsyncMock(return_value=False)
             mock_auth.return_value = mock_auth_ctx
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
 
             await execute_run(_make_job())
 
@@ -630,7 +617,7 @@ class TestLeaseLossCancellation:
         # Normal cancel: finalize and signal MUST happen
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "interrupted"
-        mock_streaming.signal_run_cancelled.assert_awaited_once_with("run-1")
+        mock_streaming.signal_run_cancelled.assert_awaited_once_with("run-1", "thread-1")
         # Done-key and cleanup MUST happen on normal cancel
         mock_signal_done.assert_awaited_once_with("run-1")
         mock_streaming.cleanup_run.assert_awaited_once_with("run-1")
@@ -726,16 +713,16 @@ class TestTerminalStateRaces:
             patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
             patch("aegra_api.services.run_executor._stream_graph", new_callable=AsyncMock, return_value=graph_result),
             patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=False),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock) as mock_signal_end,
             patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.flush_otel_spans"),
         ):
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
 
             await execute_run(_make_job())
 
-        mock_signal_end.assert_not_awaited()
+        mock_streaming.signal_run_end.assert_not_awaited()
 
 
 def _stream_filling(
@@ -744,7 +731,6 @@ def _stream_filling(
     """A ``_stream_graph`` stand-in that streams *data* into the caller's result, then optionally fails."""
 
     async def _fake(_job: RunJob, result: _GraphResult) -> _GraphResult:
-        result.data = data
         result.state = data
         result.has_interrupt = interrupt
         if error is not None:
@@ -766,7 +752,6 @@ def _cancel_committed_elsewhere(data: dict[str, Any]) -> Callable[[RunJob, _Grap
     """A ``_stream_graph`` stand-in during which another actor commits the run's cancel and reports it."""
 
     async def _fake(job: RunJob, result: _GraphResult) -> _GraphResult:
-        result.data = data
         result.state = data
         report_run(None, RunOutcome(status="interrupted"), run_id=job.identity.run_id)
         raise asyncio.CancelledError
@@ -790,7 +775,6 @@ class TestExecuteRunWebhook:
             patch("aegra_api.services.run_executor.start_run", start or AsyncMock(return_value=True)),
             patch("aegra_api.services.run_executor._stream_graph", stream),
             patch("aegra_api.services.run_executor.finalize_run", finalize),
-            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
             patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
             patch.object(webhook_delivery, "notify_run_finished") as mock_notify,
@@ -798,6 +782,7 @@ class TestExecuteRunWebhook:
             mock_streaming.cleanup_run = AsyncMock()
             mock_streaming.signal_run_error = AsyncMock()
             mock_streaming.signal_run_cancelled = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
             with contextlib.suppress(asyncio.CancelledError):
                 await execute_run(job)
         return mock_notify, finalize, job
@@ -951,7 +936,7 @@ def _webhook_job() -> RunJob:
     return RunJob(
         identity=RunIdentity(run_id="run-1", thread_id="thread-1", graph_id="graph-1"),
         user=User(identity="user-1"),
-        execution=RunExecution(input_data={"msg": "hello"}, stream_mode=["updates"]),
+        execution=RunExecution(input_data={"msg": "hello"}),
         behavior=RunBehavior(webhook="https://hooks.example.com/runs"),
     )
 
@@ -970,8 +955,8 @@ class TestStreamGraphResult:
         result = _GraphResult()
 
         async def _events(**_kwargs: Any) -> AsyncIterator[tuple[str, Any]]:
-            for event in events:
-                yield event
+            for method, data in events:
+                yield method, {"params": {"data": data}}
             if error is not None:
                 raise error
 
@@ -984,14 +969,12 @@ class TestStreamGraphResult:
 
         with (
             patch.object(run_executor_module, "get_langgraph_service", return_value=mock_service),
-            patch.object(run_executor_module, "stream_graph_events", _events),
+            patch.object(run_executor_module, "stream_native_v3_events", _events),
             patch.object(run_executor_module, "with_auth_ctx") as mock_auth,
-            patch.object(run_executor_module, "broker_manager") as bm,
             patch.object(run_executor_module, "streaming_service") as ss,
         ):
             mock_auth.return_value.__aenter__ = AsyncMock(return_value=None)
             mock_auth.return_value.__aexit__ = AsyncMock(return_value=False)
-            bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
             ss.put_to_broker = AsyncMock()
             if error is None:
                 await run_executor_module._stream_graph(job, result)
@@ -1005,11 +988,10 @@ class TestStreamGraphResult:
             _make_job(), ("values", {"count": 1}), error=RuntimeError("mid-run failure")
         )
 
-        assert result.data == {"count": 1}
         assert result.state == {"count": 1}
 
     async def test_webhook_run_reports_checkpointed_state_without_values_events(self) -> None:
-        # The client only streamed updates; the webhook still gets the final state.
+        # No values event reached the run; the webhook still gets the final state.
         result, graph = await self._stream(
             _webhook_job(), ("updates", {"step": {"count": 3}}), state=MagicMock(values={"count": 3})
         )
@@ -1031,7 +1013,6 @@ class TestStreamGraphResult:
         result, _graph = await self._stream(_make_job(), ("values", {"count": 1}), ("values", interrupt))
 
         assert result.has_interrupt is True
-        assert result.data == interrupt
         assert result.state == {"count": 1}
 
     async def test_failed_state_read_keeps_the_streamed_values_and_the_run(self) -> None:
@@ -1042,3 +1023,30 @@ class TestStreamGraphResult:
 
         graph.aget_state.assert_awaited_once()
         assert result.state == {"count": 2}
+
+
+class TestRunOutputStorage:
+    """FB patches P5/P8: no run stores a copy of the final state."""
+
+    @staticmethod
+    async def _finalized_output(*, interrupted: bool = False) -> object:
+        result = _GraphResult()
+        result.has_interrupt = interrupted
+        job = _make_job()
+        mock_finalize = AsyncMock(return_value=True)
+        with (
+            patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=True)),
+            patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
+            patch("aegra_api.services.run_executor._stream_graph", AsyncMock(return_value=result)),
+            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+        ):
+            mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_end = AsyncMock()
+            await execute_run(job)
+        return mock_finalize.await_args.kwargs["output"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("interrupted", [False, True])
+    async def test_run_stores_no_output(self, interrupted: bool) -> None:
+        assert await self._finalized_output(interrupted=interrupted) is None

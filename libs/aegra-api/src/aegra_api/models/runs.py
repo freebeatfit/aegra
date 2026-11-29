@@ -9,6 +9,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -31,6 +32,32 @@ _METADATA_MAX_VALUE_LEN = 512
 # LangGraph's checkpoint durability modes, declared here so the API contract does
 # not shift when a langgraph upgrade adds a mode.
 Durability = Literal["sync", "async", "exit"]
+
+
+# Options of the retired v1 run streams, each with the values that change nothing: the LangGraph SDK
+# sends its defaults on every call. Any other value is refused (docs/feature-support.mdx).
+_V1_STREAM_NO_OPS: dict[str, tuple[Any, ...]] = {
+    "stream": (False,),
+    "stream_mode": (None, "values", ["values"]),
+    "stream_subgraphs": (None, False),
+    "stream_resumable": (None, False),
+    "on_disconnect": (None, "continue"),
+}
+_V1_STREAM_FIELD = (
+    "No-op: every run streams on Agent Protocol v2 (POST /threads/{thread_id}/stream/events). "
+    "Only the LangGraph SDK default is accepted; any other value returns 422."
+)
+
+
+def refuse_v1_stream_option(field: str, value: Any) -> Any:
+    """Return *value* if it is a no-op for *field*; raise when it asks for a v1 run stream."""
+    no_ops = _V1_STREAM_NO_OPS[field]
+    if value in no_ops:
+        return value
+    raise ValueError(
+        f"{field}={value!r} is not supported: runs stream only on Agent Protocol v2 "
+        f"(POST /threads/{{thread_id}}/stream/events). Accepted values: {', '.join(map(repr, no_ops))}."
+    )
 
 
 class RunCreate(BaseModel):
@@ -63,12 +90,9 @@ class RunCreate(BaseModel):
         None,
         description="Deprecated alias for durability: true means 'async', false means 'exit'. 'durability' wins if both are set.",
     )
-    stream: bool = Field(False, description="Enable streaming response")
-    stream_mode: str | list[str] | None = Field(None, description="Requested stream mode(s)")
-    on_disconnect: str | None = Field(
-        None,
-        description="Behavior on client disconnect: 'cancel' (default) or 'continue'.",
-    )
+    stream: bool = Field(False, description=_V1_STREAM_FIELD)
+    stream_mode: str | list[str] | None = Field(None, description=_V1_STREAM_FIELD)
+    on_disconnect: str | None = Field(None, description=_V1_STREAM_FIELD)
     on_completion: Literal["delete", "keep"] | None = Field(
         None,
         description="Behavior after stateless run completes: 'delete' (default) removes the ephemeral thread, 'keep' preserves it.",
@@ -101,11 +125,8 @@ class RunCreate(BaseModel):
         description="Nodes to interrupt immediately after they get executed. Use '*' for all nodes.",
     )
 
-    # Subgraph configuration
-    stream_subgraphs: bool | None = Field(
-        False,
-        description="Whether to include subgraph events in streaming. When True, includes events from all subgraphs. When False (default when None), excludes subgraph events. Defaults to False for backwards compatibility.",
-    )
+    stream_subgraphs: bool | None = Field(False, description=_V1_STREAM_FIELD)
+    stream_resumable: bool | None = Field(False, description=_V1_STREAM_FIELD)
 
     # Request metadata (top-level in payload).  Reaches OTEL trace
     # attributes as ``langfuse.trace.metadata.<key>`` (and the
@@ -126,6 +147,11 @@ class RunCreate(BaseModel):
             "sub-agent type) rather than payload data."
         ),
     )
+
+    @field_validator(*_V1_STREAM_NO_OPS)
+    @classmethod
+    def refuse_v1_stream_options(cls, value: Any, info: ValidationInfo) -> Any:
+        return refuse_v1_stream_option(info.field_name or "", value)
 
     @field_validator("metadata", mode="after")
     @classmethod

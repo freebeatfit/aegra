@@ -574,7 +574,7 @@ def v2_command_route(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     monkeypatch.setattr(event_streaming, "_require_v2_enabled", lambda: None)
     monkeypatch.setattr(event_streaming, "_get_session_maker", lambda: _session)
     monkeypatch.setattr(event_streaming, "_verify_thread_owned_or_new", AsyncMock())
-    monkeypatch.setattr(v2_commands, "_thread_is_interrupted", AsyncMock(return_value=False))
+    monkeypatch.setattr(v2_commands, "_thread_status", AsyncMock(return_value="idle"))
     monkeypatch.setattr(v2_commands, "_thread_assistant_id", AsyncMock(return_value="agent"))
     prepare = AsyncMock(return_value=("run-1", object(), object()))
     monkeypatch.setattr(v2_commands, "_prepare_run", prepare)
@@ -812,7 +812,7 @@ def _read_filter_auth() -> Auth:
     return auth
 
 
-@pytest.mark.parametrize("path", ["/threads/t-1/runs", "/threads/t-1/runs/wait", "/threads/t-1/runs/stream"])
+@pytest.mark.parametrize("path", ["/threads/t-1/runs", "/threads/t-1/runs/wait"])  # v1 /runs/stream answers 410 (FB P8)
 def test_run_on_an_existing_thread_the_read_filter_hides_is_a_404(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from aegra_api.api import runs
     from aegra_api.core import auth_scope
@@ -835,7 +835,7 @@ def test_run_on_an_existing_thread_the_read_filter_hides_is_a_404(path: str, mon
     own_maker.assert_not_called()
 
 
-@pytest.mark.parametrize("path", ["/runs", "/runs/wait", "/runs/stream"])
+@pytest.mark.parametrize("path", ["/runs", "/runs/wait"])  # v1 /runs/stream answers 410 (FB P8)
 def test_stateless_run_skips_the_threads_read_filter(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from aegra_api.api import runs
 

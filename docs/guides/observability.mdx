@@ -98,7 +98,7 @@ This keeps overhead low and maintains compatibility with the entire OpenTelemetr
 
 ## Run metadata
 
-Each `POST /threads/{thread_id}/runs` (and `/runs/stream`, `/runs/wait`) request accepts an optional top-level `metadata` field whose key/value pairs are propagated onto the run's root OTEL span. This is the recommended channel for filterable trace attributes that aren't part of the LangGraph payload — tenant id, feature flag, environment tag, sub-agent type, and similar.
+Each `POST /threads/{thread_id}/runs` (and `/runs/wait`, and a v2 `run.start` command) request accepts an optional top-level `metadata` field whose key/value pairs are propagated onto the run's root OTEL span. This is the recommended channel for filterable trace attributes that aren't part of the LangGraph payload — tenant id, feature flag, environment tag, sub-agent type, and similar.
 
 ```json
 {
@@ -205,6 +205,10 @@ In production mode (`REDIS_BROKER_ENABLED=true`), the [lease reaper](/guides/wor
 The counter increments only for confirmed operations: a successful Redis push for `crashed_retried`/`stuck_pending`, a successful DB update for `crashed_exhausted`. If Redis is down during recovery, workers still pick the runs up via the Postgres poll fallback, but those recoveries are not counted (the metric never overcounts, though it can undercount during a Redis outage).
 
 All three series are exported as `0` from startup, so `rate()` queries and alerts work before the first recovery. A sustained non-zero rate of `crashed_retried` means workers are dying mid-run (check memory limits and crash loops); any growth in `crashed_exhausted` means runs are being lost permanently and is worth alerting on. In dev mode (`aegra dev`) the reaper does not run and these counters stay at zero.
+
+### Streaming data loss
+
+A run writes its events to its thread's event log with a bounded retry. When a write still fails, the run stops publishing its later events and finishes normally (its terminal event is still tried), as the LangGraph Agent Server does. `aegra_streaming_data_loss_total` counts the events not written. Any growth means open streams missed events; clients recover the thread's state when the run ends.
 
 The `/metrics` endpoint is **not** protected by Aegra's authentication middleware. This is intentional — Prometheus scrapers typically do not support application-level auth. If you need to restrict access, use network-level controls (firewall rules, internal load-balancer listeners, etc.).
 
